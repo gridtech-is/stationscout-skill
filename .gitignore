@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.json
+!examples/QB1_example_output.json
+.DS_Store
+.venv/
+venv/
+*.egg-info/
