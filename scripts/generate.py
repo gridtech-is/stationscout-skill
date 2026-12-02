@@ -129,7 +129,10 @@ def main(argv=None) -> int:
     p.add_argument("--switch-time", type=float, default=1.5, help="switchOperationTime (s)")
 
     args = p.parse_args(argv)
-    obj = build(args)
+    try:
+        obj = build(args)
+    except ValueError as exc:  # rejected logic expression / FBD content
+        raise SystemExit(f"ERROR: {exc}")
     out = tc_mod.write_test_case(obj, args.out)
     tc = obj["testCases"][0]
     groups = ", ".join("{}={}".format(g["groupType"], len(g["signalRefs"])) for g in tc["signalGroups"])

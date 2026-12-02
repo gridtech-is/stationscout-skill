@@ -29,6 +29,8 @@ CAR_NO_OPERATION, CAR_POSITION_CHANGED, CAR_BLOCKED_BY_INTERLOCKING.
 
 from __future__ import annotations
 
+import ast
+import re
 from itertools import product
 from typing import Callable, Dict, List
 
@@ -44,15 +46,77 @@ CAR_POSITION_CHANGED = "CAR_POSITION_CHANGED"
 CAR_BLOCKED_BY_INTERLOCKING = "CAR_BLOCKED_BY_INTERLOCKING"
 
 
+_INPUT_NAME = re.compile(r"^Input([1-9][0-9]*)$")
+
+
+def parse_logic(expression: str, n_inputs: int) -> ast.expr:
+    """Parse ``expression`` and check it against a strict whitelist.
+
+    Allowed: ``and`` / ``or`` / ``not`` / ``^``, parentheses, the names
+    Input1..InputN (N = ``n_inputs``) and the constants True / False. Anything
+    else (calls, attributes, subscripts, other names, numbers, strings ...) raises
+    ValueError. The expression may come from an FBD file or signal list supplied
+    by a third party, so it is never passed to ``eval``.
+    """
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"invalid logic expression {expression!r}: {exc.msg}") from None
+
+    def check(node: ast.AST) -> None:
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+            for v in node.values:
+                check(v)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            check(node.operand)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitXor):
+            check(node.left)
+            check(node.right)
+        elif isinstance(node, ast.Name):
+            m = _INPUT_NAME.match(node.id)
+            if not m:
+                raise ValueError(f"unknown variable {node.id!r} in logic expression "
+                                 f"(only Input1..Input{n_inputs} are allowed)")
+            if int(m.group(1)) > n_inputs:
+                raise ValueError(f"{node.id} used but only {n_inputs} control inputs exist")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            pass
+        else:
+            raise ValueError(f"unsupported construct {type(node).__name__!r} in logic "
+                             f"expression {expression!r} (allowed: and, or, not, ^, "
+                             f"Input1..Input{n_inputs}, True, False)")
+
+    check(tree.body)
+    return tree.body
+
+
+def _evaluate(node: ast.expr, scope: Dict[str, bool]) -> bool:
+    """Evaluate a tree already validated by ``parse_logic``."""
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            return all(_evaluate(v, scope) for v in node.values)
+        return any(_evaluate(v, scope) for v in node.values)
+    if isinstance(node, ast.UnaryOp):
+        return not _evaluate(node.operand, scope)
+    if isinstance(node, ast.BinOp):
+        return _evaluate(node.left, scope) ^ _evaluate(node.right, scope)
+    if isinstance(node, ast.Name):
+        return scope[node.id]
+    return bool(node.value)  # ast.Constant True/False
+
+
 def compile_logic(expression: str, n_inputs: int) -> Callable[..., bool]:
     """Return a function f(*inputs)->bool that evaluates ``expression``.
 
     The expression may use Input1..InputN and the operators and / or / not / ^.
-    Evaluation is sandboxed: no builtins, only the Input variables are in scope.
+    It is parsed and validated once (see ``parse_logic``) and evaluated by a small
+    tree walker; ``eval`` is never used.
     """
+    tree = parse_logic(expression, n_inputs)
+
     def f(*inputs: bool) -> bool:
         scope = {f"Input{i + 1}": bool(inputs[i]) for i in range(len(inputs))}
-        return bool(eval(expression, {"__builtins__": {}}, scope))
+        return _evaluate(tree, scope)
     f.__name__ = "Output1"
     return f
 

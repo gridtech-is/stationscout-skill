@@ -14,6 +14,7 @@ No GUI, no side effects on import. Everything is a plain function.
 from __future__ import annotations
 
 import os
+import re
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Tuple
 
@@ -100,26 +101,50 @@ def _strip_namespaces(tree: ET.ElementTree) -> ET.ElementTree:
     return tree
 
 
-def _build_expression(node_id, in_vars, blocks, block_inputs) -> str:
-    """Recursively turn an FBD network into a Python-evaluable boolean expression."""
+_FBD_INPUT_NAME = re.compile(r"^Input[1-9][0-9]*$")
+_FBD_BLOCK_TYPES = {"AND", "OR", "XOR", "NOT"}
+
+
+def _build_expression(node_id, in_vars, blocks, block_inputs, _seen=None) -> str:
+    """Recursively turn an FBD network into a boolean expression over Input1..N.
+
+    The FBD file may come from a third party, so variable names and block types
+    are checked against a whitelist here; the resulting string is then parsed and
+    validated again by ``logic.parse_logic`` (it is never ``eval``-ed).
+    """
+    _seen = set() if _seen is None else _seen
+    if node_id in _seen:
+        raise ValueError(f"FBD network has a cycle at localId {node_id!r}")
     if node_id in in_vars:
-        return in_vars[node_id]
+        name = (in_vars[node_id] or "").strip()
+        if not _FBD_INPUT_NAME.match(name):
+            raise ValueError(f"FBD inVariable {name!r} (localId {node_id}) is not of the "
+                             f"form Input1..InputN")
+        return name
     if node_id in blocks:
         block_type = blocks[node_id].upper()
+        if block_type not in _FBD_BLOCK_TYPES:
+            raise ValueError(f"unsupported FBD block type {blocks[node_id]!r} "
+                             f"(localId {node_id}); supported: AND, OR, XOR, NOT")
         parts = []
         for ref_id, negated in block_inputs.get(node_id, []):
-            sub = _build_expression(ref_id, in_vars, blocks, block_inputs)
+            sub = _build_expression(ref_id, in_vars, blocks, block_inputs,
+                                    _seen | {node_id})
             if negated:
                 sub = f"not ({sub})"
             parts.append(sub)
+        if not parts:
+            raise ValueError(f"FBD block {block_type} (localId {node_id}) has no inputs")
+        if block_type == "NOT":
+            if len(parts) != 1:
+                raise ValueError(f"FBD NOT block (localId {node_id}) must have one input")
+            return f"(not ({parts[0]}))"
         if block_type == "AND":
             return "(" + " and ".join(parts) + ")"
         if block_type == "OR":
             return "(" + " or ".join(parts) + ")"
-        if block_type == "XOR":
-            return "(" + " ^ ".join(parts) + ")"
-        return f"{block_type}(" + ", ".join(parts) + ")"
-    return f"UNKNOWN({node_id})"
+        return "(" + " ^ ".join(parts) + ")"
+    raise ValueError(f"FBD connection refers to unknown localId {node_id!r}")
 
 
 def parse_fbd(xml_path: str) -> List[Dict]:
